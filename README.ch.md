@@ -52,7 +52,6 @@
   $ --with dlock                             option, i.e. disable dlock by default
   $ --with ums                               option, i.e. disable ums by default
   $ --define 'kernel_version 6.6.92'         option, specify kernel version
-  $ --define 'rpm_release  0'                option, specify release version
 ```
 
 3. 部署指导
