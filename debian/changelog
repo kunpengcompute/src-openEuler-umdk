@@ -1,3 +1,10 @@
+umdk (25.12.0-3) UNRELEASED; urgency=medium
+
+  * debian: add log rate limiting patch for udma and use standard WQE
+    control segment for UCP jetties
+
+ -- gongwang1 <gongwang4@huawei.com>  Wed, 23 Dec 2026 00:00:00 +0800
+
 umdk (25.12.0-2) UNRELEASED; urgency=medium
 
   * debian: fix postinst to restart services with deb-systemd-invoke

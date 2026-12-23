@@ -1,0 +1,1094 @@
+Description: ub: udma: Optimize the log rate limiting function
+ Add log rate limiting support (UDMA_LOG_*_RL) and use it for UDMA
+ error/warning logs to avoid log flooding. Also use the standard WQE
+ control segment for UCP jetties, adding the UCP jetty id range from
+ the create-ctx response and selecting the matching WQE size.
+Author: Jiawei Kang <kangjiawei2@huawei.com>
+Origin: upstream, https://atomgit.com/openeuler/umdk/pull/3909
+Bug: https://atomgit.com/openeuler/umdk/issues/1091
+Last-Update: 2026-12-23
+---
+This patch header follows DEP-3: http://dep.debian.net/deps/dep3/
+diff --git a/src/urma/hw/udma/kernel_headers/udma_abi.h b/src/urma/hw/udma/kernel_headers/udma_abi.h
+index 21e8ad4..658537c 100644
+--- a/src/urma/hw/udma/kernel_headers/udma_abi.h
++++ b/src/urma/hw/udma/kernel_headers/udma_abi.h
+@@ -124,7 +124,8 @@ struct udma_create_ctx_resp {
+ 	__u32 jfr_sge;
+ 	__u32 ccu_jetty_start_id;
+ 	__u32 ccu_jetty_max_cnt;
+-	__u32 rsv1;
++	__u16 ucp_jetty_start_id;
++	__u16 ucp_jetty_max_cnt;
+ 	__aligned_u64 sq_reserved_va;
+ 	__aligned_u64 sq_reserved_len;
+ 	__aligned_u64 dtu_va_base;
+diff --git a/src/urma/hw/udma/udma_u_buf.c b/src/urma/hw/udma/udma_u_buf.c
+index 2911e08..1bb038a 100644
+--- a/src/urma/hw/udma/udma_u_buf.c
++++ b/src/urma/hw/udma/udma_u_buf.c
+@@ -18,14 +18,14 @@ void *udma_u_alloc_kernel_buf(struct udma_u_context *ctx, uint32_t buf_size)
+ 
+ 	buf = mmap(NULL, buf_size, PROT_READ | PROT_WRITE, MAP_SHARED, ctx->urma_ctx.dev_fd, offset);
+ 	if (buf == MAP_FAILED) {
+-		UDMA_LOG_ERR("mmap failed, buffer size=%u.\n", buf_size);
++		UDMA_LOG_ERR_RL("mmap failed, buffer size=%u.\n", buf_size);
+ 		return NULL;
+ 	}
+ 
+ 	ret = madvise(buf, buf_size, MADV_DONTFORK);
+ 	if (ret) {
+ 		(void)munmap(buf, buf_size);
+-		UDMA_LOG_ERR("buffer madvise failed! ret = %d\n", ret);
++		UDMA_LOG_ERR_RL("buffer madvise failed! ret = %d\n", ret);
+ 		return NULL;
+ 	}
+ 
+@@ -50,7 +50,7 @@ bool udma_u_alloc_queue_buf(struct udma_u_jetty_queue *q, uint32_t max_entry_cnt
+ 		if (!q->wrid) {
+ 			q->wrid = (uintptr_t *)calloc(q->baseblk_cnt, sizeof(uint64_t));
+ 			if (!q->wrid) {
+-				UDMA_LOG_ERR("failed to alloc buffer for work request id.\n");
++				UDMA_LOG_ERR_RL("failed to alloc buffer for work request id.\n");
+ 				return false;
+ 			}
+ 		}
+@@ -66,7 +66,7 @@ bool udma_u_alloc_queue_buf(struct udma_u_jetty_queue *q, uint32_t max_entry_cnt
+ 		if (q->hugepage) {
+ 			q->qbuf = q->hugepage->va_start;
+ 		} else {
+-			UDMA_LOG_WARN("hugepage buffer unavailable, fallback to normal buffer.\n");
++			UDMA_LOG_WARN_RL("hugepage buffer unavailable, fallback to normal buffer.\n");
+ 			q->qbuf = udma_u_alloc_kernel_buf(q->ctx, q->qbuf_size);
+ 		}
+ 	} else if (!q->cstm) {
+@@ -75,7 +75,7 @@ bool udma_u_alloc_queue_buf(struct udma_u_jetty_queue *q, uint32_t max_entry_cnt
+ 
+ alloc_queue_buf_finish:
+ 	if (!q->qbuf) {
+-		UDMA_LOG_ERR("failed to alloc queue buffer.\n");
++		UDMA_LOG_ERR_RL("failed to alloc queue buffer.\n");
+ 		if (wrid_en) {
+ 			free(q->wrid);
+ 			q->wrid = NULL;
+@@ -117,14 +117,14 @@ void *udma_u_alloc_buf(uint32_t buf_size)
+ 	buf = mmap(NULL, buf_size, PROT_READ | PROT_WRITE,
+ 		   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+ 	if (buf == MAP_FAILED) {
+-		UDMA_LOG_ERR("mmap failed, buffer size=%u.\n", buf_size);
++		UDMA_LOG_ERR_RL("mmap failed, buffer size=%u.\n", buf_size);
+ 		return NULL;
+ 	}
+ 
+ 	ret = madvise(buf, buf_size, MADV_DONTFORK);
+ 	if (ret) {
+ 		(void)munmap(buf, buf_size);
+-		UDMA_LOG_ERR("buffer madvise failed! ret = %d\n", ret);
++		UDMA_LOG_ERR_RL("buffer madvise failed! ret = %d\n", ret);
+ 		return NULL;
+ 	}
+ 
+@@ -167,7 +167,7 @@ udma_u_alloc_hugepage_priv(struct udma_u_context *ctx, uint32_t len)
+ 
+ 	priv = (struct udma_u_hugepage_priv *)calloc(1, sizeof(*priv));
+ 	if (!priv) {
+-		UDMA_LOG_ERR("alloc hugepage private failed.\n");
++		UDMA_LOG_ERR_RL("alloc hugepage private failed.\n");
+ 		return NULL;
+ 	}
+ 
+@@ -176,13 +176,13 @@ udma_u_alloc_hugepage_priv(struct udma_u_context *ctx, uint32_t len)
+ 	priv->va_base = mmap(NULL, priv->va_len, PROT_READ | PROT_WRITE,
+ 			    MAP_SHARED, ctx->urma_ctx.dev_fd, offset);
+ 	if (priv->va_base == MAP_FAILED) {
+-		UDMA_LOG_ERR("mmap failed, buffer size=%u.\n", priv->va_len);
++		UDMA_LOG_ERR_RL("mmap failed, buffer size=%u.\n", priv->va_len);
+ 		goto err_mmap;
+ 	}
+ 
+ 	ret = madvise(priv->va_base, priv->va_len, MADV_DONTFORK);
+ 	if (ret) {
+-		UDMA_LOG_ERR("buffer madvise failed! ret = %d\n", ret);
++		UDMA_LOG_ERR_RL("buffer madvise failed! ret = %d\n", ret);
+ 		goto err_madvise;
+ 	}
+ 	udma_u_hugepage_add(ctx, priv);
+@@ -204,7 +204,7 @@ struct udma_u_hugepage *udma_u_alloc_hugepage(struct udma_u_context *ctx, uint32
+ 
+ 	hugepage = (struct udma_u_hugepage *)calloc(1, sizeof(*hugepage));
+ 	if (!hugepage) {
+-		UDMA_LOG_ERR("alloc hugepage failed.\n");
++		UDMA_LOG_ERR_RL("alloc hugepage failed.\n");
+ 		return NULL;
+ 	}
+ 
+diff --git a/src/urma/hw/udma/udma_u_common.h b/src/urma/hw/udma/udma_u_common.h
+index 55667da..f91921e 100644
+--- a/src/urma/hw/udma/udma_u_common.h
++++ b/src/urma/hw/udma/udma_u_common.h
+@@ -117,6 +117,8 @@ struct udma_u_context {
+ 	bool			atomic_add_en;
+ 	uint32_t		ccu_jetty_start_id;
+ 	uint32_t		ccu_jetty_max_cnt;
++	uint16_t		ucp_jetty_start_id;
++	uint16_t		ucp_jetty_max_cnt;
+ 	bool			hugepage_enable;
+ 	pthread_mutex_t		hugepage_lock;
+ 	struct udma_u_hugepage_priv *hugepage_list;
+diff --git a/src/urma/hw/udma/udma_u_db.c b/src/urma/hw/udma/udma_u_db.c
+index 66a8ffd..932c695 100644
+--- a/src/urma/hw/udma/udma_u_db.c
++++ b/src/urma/hw/udma/udma_u_db.c
+@@ -29,7 +29,7 @@ uint64_t *udma_bitmap_alloc(uint32_t n_bits, uint32_t *bitmap_cnt)
+ 	*bitmap_cnt = align(n_bits, UDMA_BITS_PER_LONG) / UDMA_BITS_PER_LONG;
+ 	bitmap = (uint64_t *)calloc(*bitmap_cnt, sizeof(uint64_t));
+ 	if (!bitmap) {
+-		UDMA_LOG_ERR("failed to calloc bitmap!\n");
++		UDMA_LOG_ERR_RL("failed to calloc bitmap!\n");
+ 		return NULL;
+ 	}
+ 
+@@ -88,7 +88,7 @@ static struct udma_u_db_page *udma_add_db_page(struct udma_u_context *ctx,
+ 	page_size = ctx->page_size;
+ 	db_page = (struct udma_u_db_page *)calloc(1, sizeof(*db_page));
+ 	if (!db_page) {
+-		UDMA_LOG_ERR("failed to calloc SW DB page!\n");
++		UDMA_LOG_ERR_RL("failed to calloc SW DB page!\n");
+ 		return NULL;
+ 	}
+ 
+@@ -212,7 +212,7 @@ int udma_u_alloc_db(struct urma_context *urma_ctx, struct udma_u_doorbell *db)
+ 	db->addr = mmap(NULL, udma_u_ctx->page_size, PROT_READ | PROT_WRITE,
+ 			MAP_SHARED, urma_ctx->dev_fd, offset);
+ 	if (db->addr == MAP_FAILED) {
+-		UDMA_LOG_ERR("failed to mmap doorbell page, id = %u, type = %u.\n",
++		UDMA_LOG_ERR_RL("failed to mmap doorbell page, id = %u, type = %u.\n",
+ 			     db->id, db->type);
+ 		return EINVAL;
+ 	}
+diff --git a/src/urma/hw/udma/udma_u_jetty.c b/src/urma/hw/udma/udma_u_jetty.c
+index e0bc48b..01ceacc 100644
+--- a/src/urma/hw/udma/udma_u_jetty.c
++++ b/src/urma/hw/udma/udma_u_jetty.c
+@@ -44,7 +44,7 @@ static int exec_jetty_active_cmd(struct udma_u_jetty *jetty, urma_jetty_cfg_t *c
+ 	udma_u_set_udata(&udata, &cmd, (uint32_t)sizeof(cmd), &resp, (uint32_t)sizeof(resp));
+ 	ret = urma_cmd_active_jetty(&jetty->base, &udata);
+ 	if (ret) {
+-		UDMA_LOG_ERR("URMA active jetty failed.\n");
++		UDMA_LOG_ERR_RL("URMA active jetty failed.\n");
+ 		return ret;
+ 	}
+ 
+@@ -87,7 +87,7 @@ int exec_jetty_create_cmd(urma_context_t *ctx, struct udma_u_jetty *jetty,
+ 	udma_u_set_udata(&udata, &cmd, (uint32_t)sizeof(cmd), &resp, (uint32_t)sizeof(resp));
+ 	ret = urma_cmd_create_jetty(ctx, &jetty->base, cfg, &udata);
+ 	if (ret) {
+-		UDMA_LOG_ERR("URMA create JETTY failed.\n");
++		UDMA_LOG_ERR_RL("URMA create JETTY failed.\n");
+ 		return ret;
+ 	}
+ 	ret = udma_u_set_sq_by_resp(&jetty->sq, &resp);
+@@ -215,7 +215,7 @@ static int udma_u_active_jetty_prepare(urma_jetty_t *jetty, urma_jetty_cfg_t *cf
+ 	udma_jetty->sq.is_jetty = true;
+ 	ret = udma_u_create_sq(&udma_jetty->sq, &cfg->jfs_cfg);
+ 	if (ret) {
+-		UDMA_LOG_ERR("active JETTY create SQ failed, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("active JETTY create SQ failed, ret = %d.\n", ret);
+ 		remove_jetty_from_grp(udma_jetty);
+ 		return ret;
+ 	}
+@@ -233,7 +233,7 @@ urma_jetty_t *udma_u_create_jetty(urma_context_t *ctx, urma_jetty_cfg_t *cfg)
+ 
+ 	jetty = (struct udma_u_jetty *)calloc(1, sizeof(struct udma_u_jetty));
+ 	if (jetty == NULL) {
+-		UDMA_LOG_ERR("memory allocation failed.\n");
++		UDMA_LOG_ERR_RL("memory allocation failed.\n");
+ 		return NULL;
+ 	}
+ 
+@@ -249,13 +249,13 @@ urma_jetty_t *udma_u_create_jetty(urma_context_t *ctx, urma_jetty_cfg_t *cfg)
+ 			jetty->sq.dtu_en = false;
+ 			if (!udma_u_alloc_queue_buf(&jetty->sq, jetty->sq.sqe_bb_cnt * cfg->jfs_cfg.depth,
+ 			    UDMA_JFS_WQEBB, jetty->sq.aligned_size, true)) {
+-				UDMA_LOG_ERR("failed to alloc JETTY SQ after DTU failed.\n");
++				UDMA_LOG_ERR_RL("failed to alloc JETTY SQ after DTU failed.\n");
+ 				goto err_jetty_create_cmd;
+ 			}
+ 			if (exec_jetty_create_cmd(ctx, jetty, cfg))
+ 				goto err_jetty_create_cmd;
+ 		} else {
+-			UDMA_LOG_ERR("failed to create jetty.\n");
++			UDMA_LOG_ERR_RL("failed to create jetty.\n");
+ 			goto err_jetty_create_cmd;
+ 		}
+ 	}
+@@ -318,7 +318,7 @@ static urma_status_t udma_u_delete_jetty_prepare(urma_jetty_t *jetty)
+ 	if (sq->trans_mode == URMA_TM_RC && sq->tjetty) {
+ 		ret = udma_u_unbind_jetty(jetty);
+ 		if (ret) {
+-			UDMA_LOG_ERR("unbind JETTY failed, JETTY id %u.\n", sq->idx);
++			UDMA_LOG_ERR_RL("unbind JETTY failed, JETTY id %u.\n", sq->idx);
+ 			return URMA_FAIL;
+ 		}
+ 	}
+@@ -373,7 +373,7 @@ urma_status_t udma_u_delete_jetty(urma_jetty_t *jetty)
+ 
+ 	ret = urma_cmd_delete_jetty(jetty);
+ 	if (ret) {
+-		UDMA_LOG_ERR("jetty delete failed, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("jetty delete failed, ret = %d.\n", ret);
+ 		goto delete_err;
+ 	}
+ 
+@@ -414,7 +414,7 @@ urma_status_t udma_u_delete_jetty_batch(urma_jetty_t **jetty, int jetty_cnt, urm
+ 
+ 	ret = urma_cmd_delete_jetty_batch(jetty, jetty_cnt, bad_jetty);
+ 	if (ret) {
+-		UDMA_LOG_ERR("batch JETTY delete failed, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("batch JETTY delete failed, ret = %d.\n", ret);
+ 		goto delete_err;
+ 	}
+ 
+@@ -464,7 +464,7 @@ urma_status_t udma_u_unimport_jetty(urma_target_jetty_t *target_jetty)
+ 	}
+ 
+ 	if (urma_cmd_unimport_jetty(target_jetty)) {
+-		UDMA_LOG_ERR("URMA command unimport JETTY failed.\n");
++		UDMA_LOG_ERR_RL("URMA command unimport JETTY failed.\n");
+ 		return URMA_FAIL;
+ 	}
+ 
+@@ -527,7 +527,7 @@ urma_status_t udma_u_unbind_jetty(urma_jetty_t *jetty)
+ 
+ 	ret = urma_cmd_unbind_jetty(jetty);
+ 	if (ret) {
+-		UDMA_LOG_ERR("URMA command unbind JETTY failed, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("URMA command unbind JETTY failed, ret = %d.\n", ret);
+ 		return URMA_FAIL;
+ 	}
+ 
+@@ -576,18 +576,18 @@ urma_jetty_grp_t *udma_u_create_jetty_grp(urma_context_t *ctx,
+ 
+ 	jetty_grp = (struct udma_u_jetty_grp *)calloc(1, sizeof(*jetty_grp));
+ 	if (!jetty_grp) {
+-		UDMA_LOG_ERR("alloc JETTY group failed.\n");
++		UDMA_LOG_ERR_RL("alloc JETTY group failed.\n");
+ 		return NULL;
+ 	}
+ 
+ 	if (pthread_spin_init(&jetty_grp->lock, PTHREAD_PROCESS_PRIVATE)) {
+-		UDMA_LOG_ERR("init JETTY group lock failed.\n");
++		UDMA_LOG_ERR_RL("init JETTY group lock failed.\n");
+ 		goto err_spin_init;
+ 	}
+ 
+ 	ret = urma_cmd_create_jetty_grp(ctx, &jetty_grp->base, cfg, &udata);
+ 	if (ret) {
+-		UDMA_LOG_ERR("URMA command create JETTY group failed.\n");
++		UDMA_LOG_ERR_RL("URMA command create JETTY group failed.\n");
+ 		goto err_cmd_create_jetty_grp;
+ 	}
+ 
+@@ -613,7 +613,7 @@ urma_status_t udma_u_delete_jetty_grp(urma_jetty_grp_t *jetty_grp)
+ 
+ 	ret = urma_cmd_delete_jetty_grp(jetty_grp);
+ 	if (ret) {
+-		UDMA_LOG_ERR("URMA command delete JETTY group failed.\n");
++		UDMA_LOG_ERR_RL("URMA command delete JETTY group failed.\n");
+ 		return URMA_FAIL;
+ 	}
+ 
+@@ -684,14 +684,14 @@ urma_target_jetty_t *udma_u_import_jetty_ex(urma_context_t *ctx,
+ 
+ 	tjetty = (struct udma_u_target_jetty *)calloc(1, sizeof(*tjetty));
+ 	if (tjetty == NULL) {
+-		UDMA_LOG_ERR("target JETTY alloc failed in imported JETTY ex.\n");
++		UDMA_LOG_ERR_RL("target JETTY alloc failed in imported JETTY ex.\n");
+ 		return NULL;
+ 	}
+ 
+ 	udma_u_set_udata(&udrv_data, NULL, 0, NULL, 0);
+ 	if (urma_cmd_import_jetty_ex(ctx, &tjetty->urma_tjetty, &cfg,
+ 				     (urma_import_jetty_ex_cfg_t *)active_tp_cfg, &udrv_data) != 0) {
+-		UDMA_LOG_ERR("URMA command import JETTY in export failed.\n");
++		UDMA_LOG_ERR_RL("URMA command import JETTY in export failed.\n");
+ 		free(tjetty);
+ 		return NULL;
+ 	}
+@@ -744,7 +744,7 @@ urma_status_t udma_u_bind_jetty_ex(urma_jetty_t *jetty,
+ 	ret = urma_cmd_bind_jetty_ex(jetty, tjetty,
+ 				     (urma_bind_jetty_ex_cfg_t *)active_tp_cfg, NULL);
+ 	if (ret != 0) {
+-		UDMA_LOG_ERR("URMA command bind JETTY in export failed, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("URMA command bind JETTY in export failed, ret = %d.\n", ret);
+ 		return URMA_FAIL;
+ 	}
+ 
+@@ -763,13 +763,13 @@ urma_status_t udma_u_alloc_jetty(urma_context_t *ctx, urma_jetty_cfg_t *cfg,
+ 
+ 	udma_jetty = (struct udma_u_jetty *)calloc(1, sizeof(struct udma_u_jetty));
+ 	if (udma_jetty == NULL) {
+-		UDMA_LOG_ERR("UDMA JETTY allocation failed.\n");
++		UDMA_LOG_ERR_RL("UDMA JETTY allocation failed.\n");
+ 		return URMA_ENOMEM;
+ 	}
+ 
+ 	ret = urma_cmd_alloc_jetty(ctx, cfg, &udma_jetty->base, &udata);
+ 	if (ret) {
+-		UDMA_LOG_ERR("alloc jetty failed, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("alloc jetty failed, ret = %d.\n", ret);
+ 		free(udma_jetty);
+ 		return URMA_FAIL;
+ 	}
+@@ -787,7 +787,7 @@ urma_status_t udma_u_free_jetty(urma_jetty_t *jetty)
+ 
+ 	ret = urma_cmd_free_jetty(jetty, &udata);
+ 	if (ret) {
+-		UDMA_LOG_ERR("free jetty failed, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("free jetty failed, ret = %d.\n", ret);
+ 		return URMA_FAIL;
+ 	}
+ 
+@@ -1163,13 +1163,13 @@ urma_status_t udma_u_active_jetty(urma_jetty_t *jetty)
+ 			udma_jetty->sq.dtu_en = false;
+ 			if (!udma_u_alloc_queue_buf(&udma_jetty->sq, udma_jetty->sq.sqe_bb_cnt * cfg->jfs_cfg.depth,
+ 			    UDMA_JFS_WQEBB, udma_jetty->sq.aligned_size, true)) {
+-				UDMA_LOG_ERR("failed to alloc JETTY SQ after DTU failed.\n");
++				UDMA_LOG_ERR_RL("failed to alloc JETTY SQ after DTU failed.\n");
+ 				goto err_active_jetty_cmd;
+ 			}
+ 			if (exec_jetty_active_cmd(udma_jetty, cfg))
+ 				goto err_active_jetty_cmd;
+ 		} else {
+-			UDMA_LOG_ERR("failed to create jetty.\n");
++			UDMA_LOG_ERR_RL("failed to create jetty.\n");
+ 			goto err_active_jetty_cmd;
+ 		}
+ 	}
+@@ -1199,7 +1199,7 @@ urma_status_t udma_u_deactive_jetty(urma_jetty_t *jetty)
+ 
+ 	ret = urma_cmd_deactive_jetty(jetty, &udata);
+ 	if (ret) {
+-		UDMA_LOG_ERR("deactivate JETTY failed, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("deactivate JETTY failed, ret = %d.\n", ret);
+ 		return URMA_FAIL;
+ 	}
+ 
+diff --git a/src/urma/hw/udma/udma_u_jfc.c b/src/urma/hw/udma/udma_u_jfc.c
+index 3682f59..5254971 100644
+--- a/src/urma/hw/udma/udma_u_jfc.c
++++ b/src/urma/hw/udma/udma_u_jfc.c
+@@ -54,7 +54,7 @@ static int udma_u_jfc_cmd(urma_context_t *ctx, struct udma_u_jfc *jfc,
+ 
+ 	ret = urma_cmd_create_jfc(ctx, &jfc->base, cfg, &udata);
+ 	if (ret) {
+-		UDMA_LOG_ERR("failed to URMA command create JFC, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("failed to URMA command create JFC, ret = %d.\n", ret);
+ 		return ret;
+ 	}
+ 
+@@ -90,13 +90,13 @@ static int udma_u_create_cq(struct udma_u_jetty_queue *cq, urma_jfc_cfg_t *cfg)
+ 	cq->lock_free = cfg->flag.bs.lock_free;
+ 	if (!cq->lock_free &&
+ 	    pthread_spin_init(&cq->lock, PTHREAD_PROCESS_PRIVATE)) {
+-		UDMA_LOG_ERR("failed to init lock.\n");
++		UDMA_LOG_ERR_RL("failed to init lock.\n");
+ 		return EFAULT;
+ 	}
+ 
+ 	depth = cfg->depth < UDMA_U_MIN_JFC_DEPTH ? UDMA_U_MIN_JFC_DEPTH : cfg->depth;
+ 	if (!udma_u_alloc_queue_buf(cq, depth, cq->ctx->cqe_size, UDMA_HW_PAGE_SIZE, false)) {
+-		UDMA_LOG_ERR("failed to alloc JFC work queue entry buffer.\n");
++		UDMA_LOG_ERR_RL("failed to alloc JFC work queue entry buffer.\n");
+ 		goto err_alloc_buf;
+ 	}
+ 
+@@ -130,20 +130,20 @@ urma_jfc_t *udma_u_create_jfc(urma_context_t *ctx, urma_jfc_cfg_t *cfg)
+ 
+ 	jfc = (struct udma_u_jfc *)calloc(1, sizeof(*jfc));
+ 	if (!jfc) {
+-		UDMA_LOG_ERR("failed to alloc user UDMA JFC memory.\n");
++		UDMA_LOG_ERR_RL("failed to alloc user UDMA JFC memory.\n");
+ 		return NULL;
+ 	}
+ 
+ 	jfc->cq.ctx = udma_ctx;
+ 	jfc->cq.dtu_en = udma_ctx->dtu_enable;
+ 	if (udma_u_create_cq(&jfc->cq, cfg)) {
+-		UDMA_LOG_ERR("failed to create CQ.\n");
++		UDMA_LOG_ERR_RL("failed to create CQ.\n");
+ 		goto err_create_cq;
+ 	}
+ 
+ 	jfc->sw_db = (uint32_t *)udma_u_alloc_sw_db(udma_ctx, UDMA_JFC_TYPE_DB);
+ 	if (!jfc->sw_db) {
+-		UDMA_LOG_ERR("failed to create and alloc user JFC SW DB.\n");
++		UDMA_LOG_ERR_RL("failed to create and alloc user JFC SW DB.\n");
+ 		goto err_alloc_sw_db;
+ 	}
+ 
+@@ -154,13 +154,13 @@ urma_jfc_t *udma_u_create_jfc(urma_context_t *ctx, urma_jfc_cfg_t *cfg)
+ 			depth = cfg->depth < UDMA_U_MIN_JFC_DEPTH ? UDMA_U_MIN_JFC_DEPTH : cfg->depth;
+ 			if (!udma_u_alloc_queue_buf(&jfc->cq, depth, jfc->cq.ctx->cqe_size,
+ 						    UDMA_HW_PAGE_SIZE, false)) {
+-				UDMA_LOG_ERR("failed to alloc JFC work queue entry buffer after DTU failed.\n");
++				UDMA_LOG_ERR_RL("failed to alloc JFC work queue entry buffer after DTU failed.\n");
+ 				goto err_create_jfc;
+ 			}
+ 			if (udma_u_jfc_cmd(ctx, jfc, cfg))
+ 				goto err_create_jfc;
+ 		} else {
+-			UDMA_LOG_ERR("UDMA JFC failed to create URMA command.\n");
++			UDMA_LOG_ERR_RL("UDMA JFC failed to create URMA command.\n");
+ 			goto err_create_jfc;
+ 		}
+ 	}
+@@ -193,13 +193,13 @@ urma_status_t udma_u_alloc_jfc(urma_context_t *ctx, urma_jfc_cfg_t *cfg, urma_jf
+ 
+ 	ujfc = (struct udma_u_jfc *)calloc(1, sizeof(*ujfc));
+ 	if (!ujfc) {
+-		UDMA_LOG_ERR("failed to alloc user UDMA JFC memory.\n");
++		UDMA_LOG_ERR_RL("failed to alloc user UDMA JFC memory.\n");
+ 		return URMA_ENOMEM;
+ 	}
+ 
+ 	ret = urma_cmd_alloc_jfc(ctx, cfg, &ujfc->base, &udata);
+ 	if (ret) {
+-		UDMA_LOG_ERR("UDMA JFC failed to create URMA command.\n");
++		UDMA_LOG_ERR_RL("UDMA JFC failed to create URMA command.\n");
+ 		free(ujfc);
+ 		return ret;
+ 	}
+@@ -219,14 +219,14 @@ urma_status_t udma_u_active_jfc(urma_jfc_t *jfc)
+ 
+ 	ujfc->cq.dtu_en = udma_ctx->dtu_enable;
+ 	if (udma_u_create_cq(&ujfc->cq, &jfc->jfc_cfg)) {
+-		UDMA_LOG_ERR("failed to create CQ.\n");
++		UDMA_LOG_ERR_RL("failed to create CQ.\n");
+ 		return URMA_FAIL;
+ 	}
+ 
+ 	if (!ujfc->db_cstm) {
+ 		ujfc->sw_db = (uint32_t *)udma_u_alloc_sw_db(ujfc->cq.ctx, UDMA_JFC_TYPE_DB);
+ 		if (!ujfc->sw_db) {
+-			UDMA_LOG_ERR("failed to alloc user JFC SW DB.\n");
++			UDMA_LOG_ERR_RL("failed to alloc user JFC SW DB.\n");
+ 			goto err_alloc_sw_db;
+ 		}
+ 	}
+@@ -239,13 +239,13 @@ urma_status_t udma_u_active_jfc(urma_jfc_t *jfc)
+ 				UDMA_U_MIN_JFC_DEPTH : jfc->jfc_cfg.depth;
+ 			if (!udma_u_alloc_queue_buf(&ujfc->cq, depth, ujfc->cq.ctx->cqe_size,
+ 						    UDMA_HW_PAGE_SIZE, false)) {
+-				UDMA_LOG_ERR("failed to alloc JFC work queue entry buffer after DTU failed.\n");
++				UDMA_LOG_ERR_RL("failed to alloc JFC work queue entry buffer after DTU failed.\n");
+ 				goto err_create_jfc;
+ 			}
+ 			if (udma_u_active_jfc_cmd(ujfc))
+ 				goto err_create_jfc;
+ 		} else {
+-			UDMA_LOG_ERR("UDMA JFC failed to create URMA command.\n");
++			UDMA_LOG_ERR_RL("UDMA JFC failed to create URMA command.\n");
+ 			goto err_create_jfc;
+ 		}
+ 	}
+@@ -478,7 +478,7 @@ urma_status_t udma_u_deactive_jfc(urma_jfc_t *jfc)
+ 
+ 	ret = urma_cmd_deactive_jfc(jfc, &udata);
+ 	if (ret) {
+-		UDMA_LOG_ERR("ubcore deactivate JFC failed, errcode:%d.\n", ret);
++		UDMA_LOG_ERR_RL("ubcore deactivate JFC failed, errcode:%d.\n", ret);
+ 		return URMA_FAIL;
+ 	}
+ 	udma_u_free_jfc_prepare(udma_jfc, udma_ctx);
+@@ -492,7 +492,7 @@ urma_status_t udma_u_free_jfc(urma_jfc_t *jfc)
+ 	urma_cmd_udrv_priv_t udata = {};
+ 
+ 	if (urma_cmd_free_jfc(jfc, &udata)) {
+-		UDMA_LOG_ERR("ubcore free JFC failed.\n");
++		UDMA_LOG_ERR_RL("ubcore free JFC failed.\n");
+ 		return URMA_FAIL;
+ 	}
+ 	free(udma_jfc);
+@@ -505,7 +505,7 @@ urma_status_t udma_u_delete_jfc(urma_jfc_t *jfc)
+ 	struct udma_u_jfc *udma_jfc = to_udma_u_jfc(jfc);
+ 
+ 	if (urma_cmd_delete_jfc(jfc)) {
+-		UDMA_LOG_ERR("ubcore delete JFC failed.\n");
++		UDMA_LOG_ERR_RL("ubcore delete JFC failed.\n");
+ 		return URMA_FAIL;
+ 	}
+ 
+@@ -608,7 +608,7 @@ static void udma_u_parse_opcode_for_res(struct udma_u_jfc_cqe *cqe, urma_cr_t *c
+ 		cr->opcode = URMA_CR_OPC_SEND_WITH_INV;
+ 		ret = ummu_free_tid(cr->invalid_token.token_id);
+ 		if (ret)
+-			UDMA_LOG_ERR("invalidation of TID failed, ret = %d.\n", ret);
++			UDMA_LOG_ERR_RL("invalidation of TID failed, ret = %d.\n", ret);
+ 
+ 		cr->invalid_token.token_id <<= UDMA_TID_SHIFT;
+ 		break;
+@@ -892,14 +892,14 @@ urma_jfce_t *udma_u_create_jfce(urma_context_t *ctx)
+ 		(urma_jfce_t *)calloc(1, sizeof(urma_jfce_t));
+ 
+ 	if (!jfce) {
+-		UDMA_LOG_ERR("jfce memory allocation failed.\n");
++		UDMA_LOG_ERR_RL("jfce memory allocation failed.\n");
+ 		return NULL;
+ 	}
+ 	jfce->urma_ctx = ctx;
+ 
+ 	jfce->fd = urma_cmd_create_jfce(ctx);
+ 	if (jfce->fd < 0) {
+-		UDMA_LOG_ERR("ubcore create JFCE failed, fd = %d.\n",
++		UDMA_LOG_ERR_RL("ubcore create JFCE failed, fd = %d.\n",
+ 			     jfce->fd);
+ 		free(jfce);
+ 		return NULL;
+diff --git a/src/urma/hw/udma/udma_u_jfr.c b/src/urma/hw/udma/udma_u_jfr.c
+index c1d1f61..1b74db4 100644
+--- a/src/urma/hw/udma/udma_u_jfr.c
++++ b/src/urma/hw/udma/udma_u_jfr.c
+@@ -63,7 +63,7 @@ static int udma_u_create_rq(struct udma_u_context *udma_ctx,
+ 
+ 	if (!udma_u_alloc_queue_buf(rq, wqebb_cnt, UDMA_JFR_WQEBB,
+ 				   UDMA_HW_PAGE_SIZE, true)) {
+-		UDMA_LOG_ERR("failed to alloc JFR work queue entry buffer.\n");
++		UDMA_LOG_ERR_RL("failed to alloc JFR work queue entry buffer.\n");
+ 		return EINVAL;
+ 	}
+ 
+@@ -168,7 +168,7 @@ urma_jfr_t *udma_u_create_jfr(urma_context_t *ctx, urma_jfr_cfg_t *cfg)
+ 
+ 	udma_jfr = (struct udma_u_jfr *)calloc(1, sizeof(*udma_jfr));
+ 	if (!udma_jfr) {
+-		UDMA_LOG_ERR("alloc JFR failed.\n");
++		UDMA_LOG_ERR_RL("alloc JFR failed.\n");
+ 		return NULL;
+ 	}
+ 
+@@ -180,12 +180,12 @@ urma_jfr_t *udma_u_create_jfr(urma_context_t *ctx, urma_jfr_cfg_t *cfg)
+ 		goto err_spin_init;
+ 
+ 	if (udma_u_alloc_jfr_idx_que(udma_jfr)) {
+-		UDMA_LOG_ERR("failed to create JFR index queue.\n");
++		UDMA_LOG_ERR_RL("failed to create JFR index queue.\n");
+ 		goto err_alloc_idx;
+ 	}
+ 
+ 	if (udma_u_create_rq(udma_ctx, udma_jfr)) {
+-		UDMA_LOG_ERR("failed to create JFR RQE buffer.\n");
++		UDMA_LOG_ERR_RL("failed to create JFR RQE buffer.\n");
+ 		goto err_create_rq;
+ 	}
+ 
+@@ -201,7 +201,7 @@ urma_jfr_t *udma_u_create_jfr(urma_context_t *ctx, urma_jfr_cfg_t *cfg)
+ 	*udma_jfr->long_sleeptime = false;
+ 	ret = exec_jfr_create_cmd(ctx, udma_jfr, cfg);
+ 	if (ret) {
+-		UDMA_LOG_ERR("URMA command create JFR failed, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("URMA command create JFR failed, ret = %d.\n", ret);
+ 		goto err_exec_cmd;
+ 	}
+ 
+@@ -289,7 +289,7 @@ urma_status_t udma_u_delete_jfr(urma_jfr_t *jfr)
+ 
+ 	ret = urma_cmd_delete_jfr(jfr);
+ 	if (ret) {
+-		UDMA_LOG_ERR("URMA command delete JFR failed, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("URMA command delete JFR failed, ret = %d.\n", ret);
+ 		goto delete_err;
+ 	}
+ 	udma_u_free_jfr_detail(jfr);
+@@ -321,7 +321,7 @@ urma_status_t udma_u_delete_jfr_batch(urma_jfr_t **jfr, int jfr_cnt, urma_jfr_t
+ 
+ 	ret = urma_cmd_delete_jfr_batch(jfr, jfr_cnt, bad_jfr);
+ 	if (ret) {
+-		UDMA_LOG_ERR("URMA command delete JFR failed, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("URMA command delete JFR failed, ret = %d.\n", ret);
+ 		goto delete_err;
+ 	}
+ 
+@@ -397,7 +397,7 @@ urma_status_t udma_u_unimport_jfr(urma_target_jetty_t *target_jfr)
+ 	struct udma_u_target_jetty *tjfr = to_udma_u_target_jetty(target_jfr);
+ 
+ 	if (urma_cmd_unimport_jfr(target_jfr)) {
+-		UDMA_LOG_ERR("unimport JFR failed.\n");
++		UDMA_LOG_ERR_RL("unimport JFR failed.\n");
+ 		return URMA_FAIL;
+ 	}
+ 
+@@ -528,7 +528,7 @@ urma_target_jetty_t *udma_u_import_jfr_ex(urma_context_t *ctx,
+ 
+ 	tjfr = (struct udma_u_target_jetty *)calloc(1, sizeof(*tjfr));
+ 	if (tjfr == NULL) {
+-		UDMA_LOG_ERR("failed to alloc target JFR in exp process.\n");
++		UDMA_LOG_ERR_RL("failed to alloc target JFR in exp process.\n");
+ 		return NULL;
+ 	}
+ 
+@@ -544,7 +544,7 @@ urma_target_jetty_t *udma_u_import_jfr_ex(urma_context_t *ctx,
+ 
+ 	if (urma_cmd_import_jfr_ex(ctx, &tjfr->urma_tjetty,
+ 				   &cfg, (urma_import_jfr_ex_cfg_t *)active_tp_cfg, NULL) != 0) {
+-		UDMA_LOG_ERR("ubcore export import JFR failed.\n");
++		UDMA_LOG_ERR_RL("ubcore export import JFR failed.\n");
+ 		free(tjfr);
+ 		return NULL;
+ 	}
+@@ -592,13 +592,13 @@ urma_status_t udma_u_alloc_jfr(urma_context_t *ctx, urma_jfr_cfg_t *cfg, urma_jf
+ 
+ 	udma_jfr = (struct udma_u_jfr *)calloc(1, sizeof(*udma_jfr));
+ 	if (!udma_jfr) {
+-		UDMA_LOG_ERR("calloc JFR is NULL.\n");
++		UDMA_LOG_ERR_RL("calloc JFR is NULL.\n");
+ 		return URMA_ENOMEM;
+ 	}
+ 
+ 	ret = urma_cmd_alloc_jfr(ctx, cfg, &udma_jfr->base, &udata);
+ 	if (ret) {
+-		UDMA_LOG_ERR("urma cmd alloc JFR failed, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("urma cmd alloc JFR failed, ret = %d.\n", ret);
+ 		free(udma_jfr);
+ 		udma_jfr = NULL;
+ 		return URMA_FAIL;
+@@ -614,7 +614,7 @@ urma_status_t udma_u_free_jfr(urma_jfr_t *jfr)
+ 	urma_cmd_udrv_priv_t udata = {};
+ 
+ 	if (urma_cmd_free_jfr(jfr, &udata)) {
+-		UDMA_LOG_ERR("failed to free user JFR.\n");
++		UDMA_LOG_ERR_RL("failed to free user JFR.\n");
+ 		return URMA_FAIL;
+ 	}
+ 
+@@ -640,25 +640,25 @@ urma_status_t udma_u_active_jfr(urma_jfr_t *jfr)
+ 		return URMA_FAIL;
+ 
+ 	if (udma_u_alloc_jfr_idx_que(udma_jfr)) {
+-		UDMA_LOG_ERR("failed to alloc JFR index queue.\n");
++		UDMA_LOG_ERR_RL("failed to alloc JFR index queue.\n");
+ 		goto err_alloc_idx;
+ 	}
+ 
+ 	if (udma_u_create_rq(udma_ctx, udma_jfr)) {
+-		UDMA_LOG_ERR("failed to create JFR RQE buffer.\n");
++		UDMA_LOG_ERR_RL("failed to create JFR RQE buffer.\n");
+ 		goto err_create_rq;
+ 	}
+ 
+ 	if (!udma_jfr->swdb_cstm) {
+ 		udma_jfr->sw_db = (uint32_t *)udma_u_alloc_sw_db(udma_ctx, UDMA_JFR_TYPE_DB);
+ 		if (!udma_jfr->sw_db) {
+-			UDMA_LOG_ERR("failed to alloc SW DB.\n");
++			UDMA_LOG_ERR_RL("failed to alloc SW DB.\n");
+ 			goto err_alloc_sw_db;
+ 		}
+ 
+ 		udma_jfr->long_sleeptime = (bool *)udma_u_alloc_sw_db(udma_ctx, UDMA_JFR_PAYLOAD);
+ 		if (!udma_jfr->long_sleeptime) {
+-			UDMA_LOG_ERR("failed to alloc SW DB for payload.\n");
++			UDMA_LOG_ERR_RL("failed to alloc SW DB for payload.\n");
+ 			goto err_alloc_jfr_sleep_buf;
+ 		}
+ 		*udma_jfr->long_sleeptime = false;
+@@ -666,7 +666,7 @@ urma_status_t udma_u_active_jfr(urma_jfr_t *jfr)
+ 
+ 	ret = udma_u_active_jfr_cmd(udma_jfr);
+ 	if (ret) {
+-		UDMA_LOG_ERR("failed to activate JFR command, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("failed to activate JFR command, ret = %d.\n", ret);
+ 		goto err_active_cmd;
+ 	}
+ 
+@@ -889,7 +889,7 @@ urma_status_t udma_u_deactive_jfr(urma_jfr_t *jfr)
+ 
+ 	ret = urma_cmd_deactive_jfr(jfr, &udata);
+ 	if (ret) {
+-		UDMA_LOG_ERR("failed to deactivate JFR, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("failed to deactivate JFR, ret = %d.\n", ret);
+ 		udma_u_jfr_table_remove(udma_ctx, udma_jfr);
+ 		return URMA_FAIL;
+ 	}
+diff --git a/src/urma/hw/udma/udma_u_jfs.c b/src/urma/hw/udma/udma_u_jfs.c
+index 1d024df..3548392 100644
+--- a/src/urma/hw/udma/udma_u_jfs.c
++++ b/src/urma/hw/udma/udma_u_jfs.c
+@@ -98,7 +98,7 @@ int udma_u_set_sq_by_resp(struct udma_u_jetty_queue *sq,
+ 		return 0;
+ 
+ 	if (resp->buf_addr == 0) {
+-		UDMA_LOG_ERR("failed to get reserved address.\n");
++		UDMA_LOG_ERR_RL("failed to get reserved address.\n");
+ 		return EINVAL;
+ 	}
+ 
+@@ -134,7 +134,7 @@ static int udma_u_exec_jfs_active_cmd(struct udma_u_jfs *jfs, urma_jfs_cfg_t *cf
+ 	udma_u_set_udata(&udata, &cmd, (uint32_t)sizeof(cmd), &resp, (uint32_t)sizeof(resp));
+ 	ret = urma_cmd_active_jfs(&jfs->base, &udata);
+ 	if (ret != 0) {
+-		UDMA_LOG_ERR("failed to URMA command active JFS, ret is %d.\n", ret);
++		UDMA_LOG_ERR_RL("failed to URMA command active JFS, ret is %d.\n", ret);
+ 		return ret;
+ 	}
+ 
+@@ -174,7 +174,7 @@ int udma_u_exec_jfs_create_cmd(urma_context_t *ctx, struct udma_u_jfs *jfs,
+ 	udma_u_set_udata(&udata, &cmd, (uint32_t)sizeof(cmd), &resp, (uint32_t)sizeof(resp));
+ 	ret = urma_cmd_create_jfs(ctx, &jfs->base, cfg, &udata);
+ 	if (ret != 0) {
+-		UDMA_LOG_ERR("failed to URMA command create JFS, ret is %d.\n", ret);
++		UDMA_LOG_ERR_RL("failed to URMA command create JFS, ret is %d.\n", ret);
+ 		return ret;
+ 	}
+ 
+@@ -192,8 +192,10 @@ int udma_u_create_sq(struct udma_u_jetty_queue *sq, urma_jfs_cfg_t *cfg)
+ 	struct udma_u_context *ctx = sq->ctx;
+ 	uint32_t jetty_depth = cfg->depth;
+ 	uint32_t aligned_size;
++	uint32_t sqe_ctl_len;
+ 	uint32_t sqe_bb_cnt;
+ 	bool is_ccu_jetty;
++	bool is_ucp_jetty;
+ 
+ 	sq->lock_free = cfg->flag.bs.lock_free;
+ 
+@@ -203,7 +205,12 @@ int udma_u_create_sq(struct udma_u_jetty_queue *sq, urma_jfs_cfg_t *cfg)
+ 
+ 	udma_u_init_sq_param(sq, cfg);
+ 
+-	sqe_bb_cnt = sq_cal_wqebb_num(SQE_WRITE_NOTIFY_CTL_LEN,
++	is_ucp_jetty = sq->db.id > 0 && ctx->ucp_jetty_max_cnt &&
++		       sq->db.id >= ctx->ucp_jetty_start_id &&
++		       sq->db.id < ctx->ucp_jetty_start_id + ctx->ucp_jetty_max_cnt;
++
++	sqe_ctl_len = is_ucp_jetty ? SQE_NORMAL_CTL_LEN : SQE_WRITE_NOTIFY_CTL_LEN;
++	sqe_bb_cnt = sq_cal_wqebb_num(sqe_ctl_len,
+ 				      get_max_sge_num(cfg->max_sge, sq->max_inline_size),
+ 				      UDMA_JFS_WQEBB);
+ 	if (sqe_bb_cnt > MAX_SQE_BB_NUM)
+@@ -218,15 +225,19 @@ int udma_u_create_sq(struct udma_u_jetty_queue *sq, urma_jfs_cfg_t *cfg)
+ 	}
+ 	sq->max_sge_num = cfg->max_sge;
+ 
+-	is_ccu_jetty = ctx->ccu_jetty_max_cnt &&
++	is_ccu_jetty = sq->db.id > 0 && ctx->ccu_jetty_max_cnt &&
+ 		       sq->db.id >= ctx->ccu_jetty_start_id &&
+ 		       sq->db.id < ctx->ccu_jetty_start_id + ctx->ccu_jetty_max_cnt;
+-	aligned_size = is_ccu_jetty ?
+-		(UDMA_MIN_CCU_WQEBB_CNT * UDMA_JFS_WQEBB) : UDMA_HW_PAGE_SIZE;
++	if (is_ccu_jetty)
++		aligned_size = UDMA_MIN_CCU_WQEBB_CNT * UDMA_JFS_WQEBB;
++	else if (is_ucp_jetty)
++		aligned_size = UDMA_JFS_WQEBB;
++	else
++		aligned_size = UDMA_HW_PAGE_SIZE;
+ 	sq->aligned_size = aligned_size;
+ 	if (!udma_u_alloc_queue_buf(sq, sq->sqe_bb_cnt * jetty_depth,
+ 				    UDMA_JFS_WQEBB, aligned_size, true)) {
+-		UDMA_LOG_ERR("failed to alloc JFS work queue entry buffer.\n");
++		UDMA_LOG_ERR_RL("failed to alloc JFS work queue entry buffer.\n");
+ 		goto err_alloc_buf;
+ 	}
+ 
+@@ -276,7 +287,7 @@ urma_jfs_t *udma_u_create_jfs(urma_context_t *ctx, urma_jfs_cfg_t *cfg)
+ 
+ 	jfs = (struct udma_u_jfs *)calloc(1, sizeof(struct udma_u_jfs));
+ 	if (jfs == NULL) {
+-		UDMA_LOG_ERR("memory allocation failed.\n");
++		UDMA_LOG_ERR_RL("memory allocation failed.\n");
+ 		return NULL;
+ 	}
+ 
+@@ -284,7 +295,7 @@ urma_jfs_t *udma_u_create_jfs(urma_context_t *ctx, urma_jfs_cfg_t *cfg)
+ 	jfs->sq.sq_reserved = udma_ctx->sq_reserved;
+ 	jfs->sq.dtu_en = udma_ctx->dtu_enable;
+ 	if (udma_u_create_sq(&jfs->sq, cfg)) {
+-		UDMA_LOG_ERR("failed to create SQ.\n");
++		UDMA_LOG_ERR_RL("failed to create SQ.\n");
+ 		goto err_create_sq;
+ 	}
+ 
+@@ -294,7 +305,7 @@ urma_jfs_t *udma_u_create_jfs(urma_context_t *ctx, urma_jfs_cfg_t *cfg)
+ 			jfs->sq.dtu_en = false;
+ 			if (!udma_u_alloc_queue_buf(&jfs->sq, jfs->sq.sqe_bb_cnt * cfg->depth,
+ 			    UDMA_JFS_WQEBB, jfs->sq.aligned_size, true)) {
+-				UDMA_LOG_ERR("failed to alloc SQ buffer after DTU failed.\n");
++				UDMA_LOG_ERR_RL("failed to alloc SQ buffer after DTU failed.\n");
+ 				goto err_exec_cmd;
+ 			}
+ 			if (udma_u_exec_jfs_create_cmd(ctx, jfs, cfg))
+@@ -1264,13 +1275,13 @@ urma_status_t udma_u_alloc_jfs(urma_context_t *ctx, urma_jfs_cfg_t *cfg,
+ 
+ 	udma_jfs = (struct udma_u_jfs *)calloc(1, sizeof(struct udma_u_jfs));
+ 	if (udma_jfs == NULL) {
+-		UDMA_LOG_ERR("UDMA JFS allocation failed.\n");
++		UDMA_LOG_ERR_RL("UDMA JFS allocation failed.\n");
+ 		return URMA_ENOMEM;
+ 	}
+ 
+ 	ret = urma_cmd_alloc_jfs(ctx, cfg, &udma_jfs->base, &udata);
+ 	if (ret) {
+-		UDMA_LOG_ERR("alloc JFS failed, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("alloc JFS failed, ret = %d.\n", ret);
+ 		free(udma_jfs);
+ 		return URMA_FAIL;
+ 	}
+@@ -1288,7 +1299,7 @@ urma_status_t udma_u_free_jfs(urma_jfs_t *jfs)
+ 
+ 	ret = urma_cmd_free_jfs(jfs, &udata);
+ 	if (ret) {
+-		UDMA_LOG_ERR("free JFS failed, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("free JFS failed, ret = %d.\n", ret);
+ 		return URMA_FAIL;
+ 	}
+ 
+@@ -1372,7 +1383,7 @@ static int udma_u_active_jfs_prepare(urma_jfs_t *jfs, urma_jfs_cfg_t *cfg)
+ 	udma_jfs->sq.sq_reserved = udma_ctx->sq_reserved;
+ 	ret = udma_u_create_sq(&udma_jfs->sq, cfg);
+ 	if (ret)
+-		UDMA_LOG_ERR("failed to create SQ, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("failed to create SQ, ret = %d.\n", ret);
+ 
+ 	return ret;
+ }
+@@ -1409,11 +1420,11 @@ urma_status_t udma_u_active_jfs(urma_jfs_t *jfs)
+ 	udma_jfs->jfs_type = UDMA_URMA_EX_JETTY_TYPE;
+ 	ret = udma_u_exec_jfs_active_cmd(udma_jfs, cfg);
+ 	if (ret) {
+-		if(udma_jfs->sq.dtu_en) {
++		if (udma_jfs->sq.dtu_en) {
+ 			udma_jfs->sq.dtu_en = false;
+ 			if (!udma_u_alloc_queue_buf(&udma_jfs->sq, udma_jfs->sq.sqe_bb_cnt * cfg->depth,
+ 			    UDMA_JFS_WQEBB, udma_jfs->sq.aligned_size, true)) {
+-				UDMA_LOG_ERR("failed to alloc SQ buffer after DTU failed.\n");
++				UDMA_LOG_ERR_RL("failed to alloc SQ buffer after DTU failed.\n");
+ 				goto err_active_jfs_cmd;
+ 			}
+ 			if (udma_u_exec_jfs_active_cmd(udma_jfs, cfg))
+@@ -1443,7 +1454,7 @@ urma_status_t udma_u_deactive_jfs(urma_jfs_t *jfs)
+ 
+ 	ret = urma_cmd_deactive_jfs(jfs, &udata);
+ 	if (ret) {
+-		UDMA_LOG_ERR("deactivate JFS failed, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("deactivate JFS failed, ret = %d.\n", ret);
+ 		return URMA_FAIL;
+ 	}
+ 
+diff --git a/src/urma/hw/udma/udma_u_log.c b/src/urma/hw/udma/udma_u_log.c
+index d1143f0..12c35b2 100644
+--- a/src/urma/hw/udma/udma_u_log.c
++++ b/src/urma/hw/udma/udma_u_log.c
+@@ -104,3 +104,33 @@ void udma_log(const char *function, int line, enum udma_vlog_level level, const
+ 	(void)udma_vlog(function, line, level, format, va);
+ 	va_end(va);
+ }
++
++bool udma_ratelimit(struct udma_ratelimit_state *rs, const char *func, int line)
++{
++	struct timespec now;
++	uint64_t interval;
++	bool ret = true;
++
++	pthread_mutex_lock(&rs->lock);
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	interval = (now.tv_sec - rs->begin.tv_sec) * NS_PER_SEC + now.tv_nsec - rs->begin.tv_nsec;
++	if (interval > UDMA_RATELIMIT_INTERVAL) {
++		if (rs->missed) {
++			udma_log(func, line, UDMA_VLOG_LEVEL_WARNING,
++				 "%u callbacks suppressed.\n", rs->missed);
++			rs->missed = 0;
++		}
++		rs->begin = now;
++		rs->printed = 0;
++	}
++
++	if (rs->printed < UDMA_RATELIMIT_BURST) {
++		rs->printed++;
++	} else {
++		rs->missed++;
++		ret = false;
++	}
++	pthread_mutex_unlock(&rs->lock);
++
++	return ret;
++}
+diff --git a/src/urma/hw/udma/udma_u_log.h b/src/urma/hw/udma/udma_u_log.h
+index 0689069..d7ffed0 100644
+--- a/src/urma/hw/udma/udma_u_log.h
++++ b/src/urma/hw/udma/udma_u_log.h
+@@ -12,6 +12,32 @@
+ 
+ #include <pthread.h>
+ #include <stdbool.h>
++#include <stdint.h>
++#include <time.h>
++
++#define NS_PER_SEC 1000000000ULL
++#define UDMA_RATELIMIT_INTERVAL 1000000000ULL
++#define UDMA_RATELIMIT_BURST 2
++
++#define UDMA_LOG_RL(l, ...)								\
++do {											\
++	static struct udma_ratelimit_state rs = {					\
++		.printed = 0,								\
++		.missed = 0,								\
++		.begin = {0},								\
++		.lock = PTHREAD_MUTEX_INITIALIZER					\
++	};										\
++	if (!udma_log_drop(UDMA_VLOG_LEVEL_##l)) {					\
++		if (!udma_log_drop(UDMA_VLOG_LEVEL_DEBUG) ||				\
++		    udma_ratelimit(&rs, __func__, __LINE__))				\
++			udma_log(__func__, __LINE__, UDMA_VLOG_LEVEL_##l, __VA_ARGS__);	\
++	}										\
++} while (0)
++
++#define UDMA_LOG_INFO_RL(...) UDMA_LOG_RL(INFO, __VA_ARGS__)
++#define UDMA_LOG_ERR_RL(...) UDMA_LOG_RL(ERR, __VA_ARGS__)
++#define UDMA_LOG_WARN_RL(...) UDMA_LOG_RL(WARNING, __VA_ARGS__)
++#define UDMA_LOG_DEBUG_RL(...) UDMA_LOG_RL(DEBUG, __VA_ARGS__)
+ 
+ enum udma_vlog_level {
+ 	UDMA_VLOG_LEVEL_EMERG,
+@@ -30,10 +56,18 @@ struct udma_vlog_level_st {
+ 	pthread_mutex_t lock;
+ };
+ 
++struct udma_ratelimit_state {
++	uint32_t printed;
++	uint32_t missed;
++	struct timespec begin;
++	pthread_mutex_t lock;
++};
++
+ bool udma_log_drop(enum udma_vlog_level level);
+ void udma_getenv_log_level(void);
+ void udma_log(const char *function, int line, enum udma_vlog_level level,
+ 	      const char *format, ...) __attribute__((format(printf, 4, 5)));
++bool udma_ratelimit(struct udma_ratelimit_state *rs, const char *func, int line);
+ enum udma_vlog_level udma_log_get_level_from_string(const char* level_string);
+ 
+ #define UDMA_LOG(l, ...)								\
+diff --git a/src/urma/hw/udma/udma_u_ops.c b/src/urma/hw/udma/udma_u_ops.c
+index 969e6f8..5d32f7b 100644
+--- a/src/urma/hw/udma/udma_u_ops.c
++++ b/src/urma/hw/udma/udma_u_ops.c
+@@ -159,6 +159,8 @@ static void udma_u_init_context(struct udma_u_context *udma_ctx,
+ 	udma_ctx->atomic_add_en = resp->atomic_add_en;
+ 	udma_ctx->ccu_jetty_start_id = resp->ccu_jetty_start_id;
+ 	udma_ctx->ccu_jetty_max_cnt = resp->ccu_jetty_max_cnt;
++	udma_ctx->ucp_jetty_start_id = resp->ucp_jetty_start_id;
++	udma_ctx->ucp_jetty_max_cnt = resp->ucp_jetty_max_cnt;
+ 	udma_ctx->hugepage_enable = resp->hugepage_enable;
+ 	udma_ctx->sva_sep_mode_en = resp->sva_sep_mode_en;
+ 	udma_ctx->st64b_en = resp->st64b_en;
+diff --git a/src/urma/hw/udma/udma_u_segment.c b/src/urma/hw/udma/udma_u_segment.c
+index 0bc12e5..eacc52e 100644
+--- a/src/urma/hw/udma/udma_u_segment.c
++++ b/src/urma/hw/udma/udma_u_segment.c
+@@ -100,7 +100,7 @@ static int udma_exec_register_seg_cmd(urma_context_t *urma_ctx,
+ 
+ 	ret = urma_cmd_register_seg(urma_ctx, urma_tseg, seg_cfg, &udata);
+ 	if (ret)
+-		UDMA_LOG_ERR("pin segment failed, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("pin segment failed, ret = %d.\n", ret);
+ 
+ 	return ret;
+ }
+@@ -126,7 +126,7 @@ static void udma_u_ungrant_seg(struct udma_u_segment *seg)
+ 	ret = ummu_ungrant(udma_tid->tid, (void *)seg->urma_tseg.seg.ubva.va,
+ 			   seg->urma_tseg.seg.len);
+ 	if (ret)
+-		UDMA_LOG_ERR("ungrant segment failed, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("ungrant segment failed, ret = %d.\n", ret);
+ }
+ 
+ urma_target_seg_t *udma_u_register_seg(urma_context_t *urma_ctx,
+@@ -141,7 +141,7 @@ urma_target_seg_t *udma_u_register_seg(urma_context_t *urma_ctx,
+ 
+ 	seg = (struct udma_u_segment *)calloc(1, sizeof(*seg));
+ 	if (!seg) {
+-		UDMA_LOG_ERR("alloc segment failed.\n");
++		UDMA_LOG_ERR_RL("alloc segment failed.\n");
+ 		return NULL;
+ 	}
+ 
+@@ -149,7 +149,7 @@ urma_target_seg_t *udma_u_register_seg(urma_context_t *urma_ctx,
+ 
+ 	ret = udma_u_grant_segment(seg);
+ 	if (ret) {
+-		UDMA_LOG_ERR("segment grant failed, access = %d, ret = %d.\n",
++		UDMA_LOG_ERR_RL("segment grant failed, access = %d, ret = %d.\n",
+ 			     seg_cfg->flag.bs.access, ret);
+ 		goto err_ummu_grant;
+ 	}
+@@ -178,7 +178,7 @@ urma_status_t udma_u_unregister_seg(urma_target_seg_t *target_seg)
+ 
+ 	ret = urma_cmd_unregister_seg(target_seg);
+ 	if (ret) {
+-		UDMA_LOG_ERR("URMA command unregister segment failed, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("URMA command unregister segment failed, ret = %d.\n", ret);
+ 		return URMA_FAIL;
+ 	}
+ 
+@@ -206,7 +206,7 @@ urma_target_seg_t *udma_u_import_seg(urma_context_t *ctx, urma_seg_t *seg,
+ 
+ 	tseg = (struct udma_u_segment *)calloc(1, sizeof(*tseg));
+ 	if (!tseg) {
+-		UDMA_LOG_ERR("alloc target segment failed.\n");
++		UDMA_LOG_ERR_RL("alloc target segment failed.\n");
+ 		return NULL;
+ 	}
+ 
+diff --git a/src/urma/hw/udma/udma_u_tid.c b/src/urma/hw/udma/udma_u_tid.c
+index d00044c..99c6939 100644
+--- a/src/urma/hw/udma/udma_u_tid.c
++++ b/src/urma/hw/udma/udma_u_tid.c
+@@ -19,7 +19,7 @@ static int udma_exec_alloc_tid_cmd(urma_context_t *ctx, uint32_t tid,
+ 	udma_u_set_udata(&udata, &tid, sizeof(tid), NULL, 0);
+ 	ret = urma_cmd_alloc_token_id(ctx, keyid, &udata);
+ 	if (ret)
+-		UDMA_LOG_ERR("URMA command alloc TID failed, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("URMA command alloc TID failed, ret = %d.\n", ret);
+ 
+ 	return ret;
+ }
+@@ -33,13 +33,13 @@ static urma_token_id_t *udma_u_alloc_tid_common(urma_context_t *ctx, enum ummu_m
+ 
+ 	udma_tid = (struct udma_u_tid *)calloc(1, sizeof(*udma_tid));
+ 	if (udma_tid == NULL) {
+-		UDMA_LOG_ERR("allocate UDMA TID failed.\n");
++		UDMA_LOG_ERR_RL("allocate UDMA TID failed.\n");
+ 		return NULL;
+ 	}
+ 
+ 	ret = ummu_allocate_tid(&tid_attr, &tid);
+ 	if (ret != 0) {
+-		UDMA_LOG_ERR("UMMU allocate TID failed, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("UMMU allocate TID failed, ret = %d.\n", ret);
+ 		goto err_ummu_alloc_tid;
+ 	}
+ 
+@@ -61,7 +61,7 @@ static urma_token_id_t *udma_u_alloc_tid_common(urma_context_t *ctx, enum ummu_m
+ err_cmd_alloc_key_id:
+ 	ret = ummu_free_tid(tid);
+ 	if (ret != 0)
+-		UDMA_LOG_ERR("UMMU free TID failed, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("UMMU free TID failed, ret = %d.\n", ret);
+ err_ummu_alloc_tid:
+ 	free(udma_tid);
+ 	return NULL;
+@@ -74,13 +74,13 @@ urma_status_t udma_u_free_tid(urma_token_id_t *tid)
+ 
+ 	ret = urma_cmd_free_token_id(tid);
+ 	if (ret != 0) {
+-		UDMA_LOG_ERR("URMA command free TID failed, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("URMA command free TID failed, ret = %d.\n", ret);
+ 		return URMA_FAIL;
+ 	}
+ 
+ 	ret = ummu_free_tid(udma_tid->tid);
+ 	if (ret != 0)
+-		UDMA_LOG_ERR("UMMU free TID failed, ret = %d.\n", ret);
++		UDMA_LOG_ERR_RL("UMMU free TID failed, ret = %d.\n", ret);
+ 
+ 	free(udma_tid);
+ 
